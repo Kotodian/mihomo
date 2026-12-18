@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -15,7 +16,15 @@ import (
 
 const packetQueueSize = 256
 
-// Binding owns one overlay instance's address and reply sender.
+var (
+	loopbackPrefix  = netip.MustParsePrefix("127.0.0.0/8")
+	linkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
+	multicastPrefix = netip.MustParsePrefix("224.0.0.0/4")
+	thisNetPrefix   = netip.MustParsePrefix("0.0.0.0/8")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+// Binding owns one overlay instance's address, optional managed routes, and reply sender.
 type Binding struct {
 	name    string
 	ctx     context.Context
@@ -26,13 +35,18 @@ type Binding struct {
 
 	// Protected by shared.Mutex.
 	address netip.Addr
+	routes  []netip.Prefix
 	closed  bool
 }
 
 type packetDevice interface {
+	deviceName() string
+	mtu() int
 	inject([]byte) error
 	addAddress(netip.Addr) error
 	removeAddress(netip.Addr) error
+	addRoute(netip.Prefix, netip.Addr) error
+	removeRoute(netip.Prefix, netip.Addr) error
 }
 
 type route struct {
@@ -41,21 +55,25 @@ type route struct {
 }
 
 type routeTable struct {
-	device packetDevice
-	routes []route
+	device     packetDevice
+	deviceName string
+	mtu        int
+	routes     []route
 }
 
 var shared = struct {
 	// Interface configuration can block. Neither packet direction takes this
 	// control-plane lock; both use an immutable, atomically published table.
 	sync.Mutex
-	bindings map[*Binding]struct{}
-	device   packetDevice
-	aliases  map[netip.Addr]struct{}
-	table    atomic.Pointer[routeTable]
+	bindings      map[*Binding]struct{}
+	device        packetDevice
+	aliases       map[netip.Addr]struct{}
+	managedRoutes map[netip.Prefix]netip.Addr
+	table         atomic.Pointer[routeTable]
 }{
-	bindings: make(map[*Binding]struct{}),
-	aliases:  make(map[netip.Addr]struct{}),
+	bindings:      make(map[*Binding]struct{}),
+	aliases:       make(map[netip.Addr]struct{}),
+	managedRoutes: make(map[netip.Prefix]netip.Addr),
 }
 
 // New registers an instance without creating a TUN. A reload of the same
@@ -130,8 +148,84 @@ func (b *Binding) SetAddress(address netip.Addr) error {
 	return reconcileAddresses()
 }
 
-// Caller holds shared.Mutex. Only aliases actually installed by this bridge
-// are published. Failed removals stay owned and are retried on the next update.
+// MTU returns the attached shared TUN interface's MTU, or 0 if no TUN is attached.
+func MTU() int {
+	table := shared.table.Load()
+	if table == nil {
+		return 0
+	}
+	return table.mtu
+}
+
+// DeviceName returns the attached shared TUN interface name, or "" if none.
+func DeviceName() string {
+	table := shared.table.Load()
+	if table == nil {
+		return ""
+	}
+	return table.deviceName
+}
+
+// SetRoutes updates the IPv4 prefixes routed to the shared TUN with this
+// binding's overlay alias as the preferred source address (-ifa). Passing nil
+// or an empty slice withdraws all managed routes owned by this binding.
+func (b *Binding) SetRoutes(prefixes []netip.Prefix) error {
+	normalized, err := normalizeHostRoutes(prefixes)
+	if err != nil {
+		return err
+	}
+	shared.Lock()
+	defer shared.Unlock()
+	if b.closed || b.ctx.Err() != nil {
+		return os.ErrClosed
+	}
+	b.routes = normalized
+	return reconcileAddresses()
+}
+
+func normalizeHostRoutes(prefixes []netip.Prefix) ([]netip.Prefix, error) {
+	if len(prefixes) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(prefixes))
+	for _, raw := range prefixes {
+		if !raw.IsValid() {
+			return nil, fmt.Errorf("invalid host TUN route prefix: %s", raw)
+		}
+		addr := raw.Addr().Unmap()
+		if !addr.Is4() {
+			return nil, fmt.Errorf("invalid host TUN IPv4 route prefix: %s", raw)
+		}
+		bits := raw.Bits()
+		if raw.Addr().Is4In6() {
+			bits -= 96
+		}
+		if bits <= 0 || bits > 32 {
+			return nil, fmt.Errorf("host TUN route prefix length out of range: %s", raw)
+		}
+		p := netip.PrefixFrom(addr, bits).Masked()
+		if p.Overlaps(thisNetPrefix) ||
+			p.Overlaps(loopbackPrefix) ||
+			p.Overlaps(linkLocalPrefix) ||
+			p.Overlaps(multicastPrefix) ||
+			p.Overlaps(benchmarkPrefix) {
+			return nil, fmt.Errorf("disallowed host TUN route prefix: %s", p)
+		}
+		out = append(out, p)
+	}
+	slices.SortFunc(out, comparePrefix)
+	return slices.Compact(out), nil
+}
+
+func comparePrefix(a, b netip.Prefix) int {
+	if c := a.Addr().Compare(b.Addr()); c != 0 {
+		return c
+	}
+	return a.Bits() - b.Bits()
+}
+
+// Caller holds shared.Mutex. Only aliases and routes actually installed by this
+// bridge are published. Failed removals stay owned and are retried on the next update.
 func reconcileAddresses() error {
 	publishRoutes()
 	if shared.device == nil {
@@ -143,7 +237,56 @@ func reconcileAddresses() error {
 			desired[b.address] = struct{}{}
 		}
 	}
+
+	desiredRoutes := make(map[netip.Prefix]netip.Addr)
+	conflictingRoutes := make(map[netip.Prefix]struct{})
 	var errs []error
+	for b := range shared.bindings {
+		if !b.address.IsValid() || b.ctx.Err() != nil || len(b.routes) == 0 {
+			continue
+		}
+		for _, p := range b.routes {
+			if _, conflicted := conflictingRoutes[p]; conflicted {
+				continue
+			}
+			// Do not let one overlay binding's managed route hijack another binding's alias.
+			overlapsOtherAlias := false
+			for other := range shared.bindings {
+				if other != b && other.address.IsValid() && other.ctx.Err() == nil && p.Contains(other.address) {
+					overlapsOtherAlias = true
+					errs = append(errs, fmt.Errorf("host TUN route %s for %s overlaps %s address %s", p, b.name, other.name, other.address))
+					break
+				}
+			}
+			if overlapsOtherAlias {
+				conflictingRoutes[p] = struct{}{}
+				delete(desiredRoutes, p)
+				continue
+			}
+			if existingSrc, ok := desiredRoutes[p]; ok && existingSrc != b.address {
+				conflictingRoutes[p] = struct{}{}
+				delete(desiredRoutes, p)
+				errs = append(errs, fmt.Errorf("host TUN route %s conflicts between %s and %s", p, existingSrc, b.address))
+				continue
+			}
+			desiredRoutes[p] = b.address
+		}
+	}
+
+	// Remove stale routes before withdrawing their source aliases.
+	for prefix, installedSrc := range shared.managedRoutes {
+		desiredSrc, ok := desiredRoutes[prefix]
+		_, srcStillDesired := desired[installedSrc]
+		if ok && desiredSrc == installedSrc && srcStillDesired {
+			continue
+		}
+		if err := shared.device.removeRoute(prefix, installedSrc); err != nil {
+			errs = append(errs, err)
+		} else {
+			delete(shared.managedRoutes, prefix)
+		}
+	}
+
 	for address := range shared.aliases {
 		if _, ok := desired[address]; ok {
 			continue
@@ -164,6 +307,22 @@ func reconcileAddresses() error {
 			shared.aliases[address] = struct{}{}
 		}
 	}
+
+	// Install desired routes only after their source aliases are present on the TUN.
+	for prefix, src := range desiredRoutes {
+		if installedSrc, ok := shared.managedRoutes[prefix]; ok && installedSrc == src {
+			continue
+		}
+		if _, ok := shared.aliases[src]; !ok {
+			continue
+		}
+		if err := shared.device.addRoute(prefix, src); err != nil {
+			errs = append(errs, err)
+		} else {
+			shared.managedRoutes[prefix] = src
+		}
+	}
+
 	publishRoutes()
 	return errors.Join(errs...)
 }
@@ -171,6 +330,8 @@ func reconcileAddresses() error {
 func publishRoutes() {
 	table := &routeTable{device: shared.device}
 	if shared.device != nil {
+		table.deviceName = shared.device.deviceName()
+		table.mtu = shared.device.mtu()
 		for b := range shared.bindings {
 			if _, ok := shared.aliases[b.address]; ok && b.ctx.Err() == nil {
 				table.routes = append(table.routes, route{address: b.address, binding: b})
@@ -240,6 +401,12 @@ func detach(device packetDevice) {
 	}
 	shared.device = nil
 	publishRoutes()
+	for prefix, src := range shared.managedRoutes {
+		if err := device.removeRoute(prefix, src); err != nil {
+			log.Warnln("[TUN] remove overlay route %s via %s: %v", prefix, src, err)
+		}
+		delete(shared.managedRoutes, prefix)
+	}
 	for address := range shared.aliases {
 		if err := device.removeAddress(address); err != nil {
 			log.Warnln("[TUN] remove overlay alias %s: %v", address, err)

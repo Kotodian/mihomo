@@ -2,17 +2,23 @@ package hosttun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/log"
 
 	tun "github.com/metacubex/sing-tun"
 	"github.com/metacubex/sing/common/buf"
+	bsdroute "golang.org/x/net/route"
+	"golang.org/x/sys/unix"
 )
 
 const Supported = true
@@ -21,7 +27,9 @@ type device struct {
 	tun.DarwinTUN
 	name      string
 	index     int
+	mtuVal    int
 	autoRoute bool
+	routeSeq  atomic.Int32
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -39,11 +47,23 @@ func Wrap(native tun.Tun, name string, autoRoute bool) (tun.Tun, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &device{DarwinTUN: batch, name: name, index: iface.Index, autoRoute: autoRoute}
+	mtu := iface.MTU
+	if mtu <= 0 {
+		mtu = 1500
+	}
+	d := &device{DarwinTUN: batch, name: name, index: iface.Index, mtuVal: mtu, autoRoute: autoRoute}
 	if err := attach(d); err != nil {
 		return nil, err
 	}
 	return wrapGVisor(d), nil
+}
+
+func (d *device) deviceName() string {
+	return d.name
+}
+
+func (d *device) mtu() int {
+	return d.mtuVal
 }
 
 func (d *device) Read(packet []byte) (int, error) {
@@ -155,6 +175,120 @@ func (d *device) removeAddress(address netip.Addr) error {
 		}
 	}
 	return nil
+}
+
+func (d *device) addRoute(prefix netip.Prefix, source netip.Addr) error {
+	if !d.autoRoute {
+		return fmt.Errorf("shared host stack requires tun.auto-route: true")
+	}
+	prefix = prefix.Masked()
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, iface := range interfaces {
+		if iface.Name == d.name && iface.Index == d.index {
+			found = true
+			continue
+		}
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addresses, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, existing := range addresses {
+			ifacePrefix, err := netip.ParsePrefix(existing.String())
+			if err != nil {
+				continue
+			}
+			addr := ifacePrefix.Addr().Unmap()
+			if !addr.Is4() {
+				continue
+			}
+			bits := ifacePrefix.Bits()
+			if ifacePrefix.Addr().Is4In6() {
+				bits -= 96
+			}
+			connected := netip.PrefixFrom(addr, bits).Masked()
+			if connected.Overlaps(prefix) && prefix.Bits() >= connected.Bits() {
+				return fmt.Errorf("overlay route %s conflicts with %s subnet %s", prefix, iface.Name, connected)
+			}
+		}
+	}
+	if !found {
+		return fmt.Errorf("shared TUN %s has been replaced or closed", d.name)
+	}
+	if err := d.sendRouteMessage(unix.RTM_ADD, prefix, source, true); err != nil {
+		return fmt.Errorf("add shared TUN route %s via %s on %s: %w", prefix, source, d.name, err)
+	}
+	log.Infoln("[TUN] added overlay route %s via %s on %s", prefix, source, d.name)
+	return nil
+}
+
+func (d *device) removeRoute(prefix netip.Prefix, source netip.Addr) error {
+	prefix = prefix.Masked()
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	found := false
+	for i := range interfaces {
+		if interfaces[i].Name == d.name && interfaces[i].Index == d.index {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	if err := d.sendRouteMessage(unix.RTM_DELETE, prefix, source, false); err != nil {
+		if errors.Is(err, unix.ESRCH) {
+			return nil
+		}
+		return fmt.Errorf("remove shared TUN route %s via %s on %s: %w", prefix, source, d.name, err)
+	}
+	log.Infoln("[TUN] removed overlay route %s via %s on %s", prefix, source, d.name)
+	return nil
+}
+
+func (d *device) sendRouteMessage(msgType int, prefix netip.Prefix, source netip.Addr, includeInterface bool) error {
+	flags := unix.RTF_UP | unix.RTF_STATIC | unix.RTF_GATEWAY
+	addrs := make([]bsdroute.Addr, syscall.RTAX_MAX)
+	addrs[syscall.RTAX_DST] = &bsdroute.Inet4Addr{IP: prefix.Addr().As4()}
+	addrs[syscall.RTAX_GATEWAY] = &bsdroute.Inet4Addr{IP: source.As4()}
+	if prefix.Bits() == 32 {
+		flags |= unix.RTF_HOST
+	} else {
+		mask := net.CIDRMask(prefix.Bits(), 32)
+		addrs[syscall.RTAX_NETMASK] = &bsdroute.Inet4Addr{IP: [4]byte{mask[0], mask[1], mask[2], mask[3]}}
+	}
+	if includeInterface {
+		addrs[syscall.RTAX_IFP] = &bsdroute.LinkAddr{Index: d.index, Name: d.name}
+		addrs[syscall.RTAX_IFA] = &bsdroute.Inet4Addr{IP: source.As4()}
+	}
+	msg := bsdroute.RouteMessage{
+		Version: unix.RTM_VERSION,
+		Type:    msgType,
+		Flags:   flags,
+		Index:   d.index,
+		ID:      uintptr(os.Getpid()),
+		Seq:     int(d.routeSeq.Add(1)),
+		Addrs:   addrs,
+	}
+	raw, err := msg.Marshal()
+	if err != nil {
+		return err
+	}
+	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	_, err = unix.Write(fd, raw)
+	return err
 }
 
 func (d *device) ifconfig(args ...string) error {

@@ -32,6 +32,7 @@ import (
 	"github.com/metacubex/tailscale/net/netmon"
 	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/tsnet"
+	"github.com/metacubex/tailscale/types/netmap"
 	"github.com/metacubex/tailscale/types/nettype"
 	D "github.com/miekg/dns"
 	"github.com/samber/lo"
@@ -53,6 +54,7 @@ type Tailscale struct {
 
 	serverStarted bool
 
+	hostTUN               *tailscaleHostTUN
 	hostForward           *tailscaleHostForwarder
 	unregisterHostForward []func()
 	unregisterDNSResolver func()
@@ -67,6 +69,7 @@ type TailscaleOption struct {
 	StateDir    string                     `proxy:"state-dir,omitempty"`
 	Ephemeral   bool                       `proxy:"ephemeral,omitempty"`
 	UDP         bool                       `proxy:"udp,omitempty"`
+	HostStack   string                     `proxy:"host-stack,omitempty"`
 	HostForward TailscaleHostForwardOption `proxy:"host-forward,omitempty"`
 
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
@@ -333,6 +336,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	if _, err := buildTailscaleMaskedPrefs(option); err != nil {
 		return nil, err
 	}
+	hostStack, err := tailscaleHostStack(option)
+	if err != nil {
+		return nil, err
+	}
 	if option.HostForward.Enabled {
 		if _, err := tailscaleHostForwardMode(option.HostForward); err != nil {
 			return nil, err
@@ -368,6 +375,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		backendInitCh: make(chan struct{}),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
+	if hostStack == tailscaleHostStackSystem {
+		bindingName := fmt.Sprintf("Tailscale/%s/%s", option.ProviderName, option.Name)
+		outbound.hostTUN = newTailscaleHostTUN(ctx, option.Name, bindingName)
+	}
 	outbound.server = &tsnet.Server{
 		Dir:        option.StateDir,
 		Hostname:   option.Hostname,
@@ -382,7 +393,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		},
 		SystemPacketListener: func(ctx context.Context, network, address string) (net.PacketConn, error) {
 			log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", option.Name, network, address)
-			pc, err := outbound.dialer.ListenPacket(ctx, network, address, netip.AddrPort{})
+			pc, err := listenTailscalePacket(ctx, outbound.dialer, option.Interface, network, address)
 			log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
 			return pc, err
 		},
@@ -400,9 +411,20 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 			log.Debugln("[Tailscale](%s) %s", option.Name, fmt.Sprintf(format, args...))
 		},
 	}
+	if outbound.hostTUN != nil {
+		outbound.server.Tun = outbound.hostTUN
+	}
 	dnsTransport := tailscaleDNSTransport{tailscale: outbound}
 	outbound.dnsResolver = dns.NewResolverFromClient(dnsTransport)
 	outbound.unregisterDNSResolver = dns.RegisterTailscaleDnsClient(option.Name, dnsTransport)
+	if outbound.hostTUN != nil {
+		if err := outbound.start(); err != nil {
+			_ = outbound.Close()
+			return nil, fmt.Errorf("start tailscale proxy: %w", err)
+		}
+		log.Infoln("[Tailscale](%s) host-stack enabled: mode=%s accept-routes=%v", option.Name, hostStack, option.AcceptRoutes != nil && *option.AcceptRoutes)
+		return outbound, nil
+	}
 	hostForward, err := newTailscaleHostForwarder(ctx, option.Name, option.HostForward, outbound.server.TailscaleIPs)
 	if err != nil {
 		_ = outbound.Close()
@@ -459,7 +481,11 @@ func (t *Tailscale) watchBackendState() {
 		t.setBackendInitialized(err)
 		return
 	}
-	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState)
+	mask := ipn.NotifyInitialState
+	if t.hostTUN != nil {
+		mask |= ipn.NotifyInitialNetMap
+	}
+	watcher, err := lc.WatchIPNBus(t.ctx, mask)
 	if err != nil {
 		t.setBackendInitialized(err)
 		return
@@ -468,29 +494,83 @@ func (t *Tailscale) watchBackendState() {
 
 	backendInitialized := false
 	exitNodeNeedsStatus := tailscaleExitNodeNeedsStatus(t.option)
+	exitNodeApplied := false
+	var currentState ipn.State
+	var lastNetMap *netmap.NetworkMap
+	var lastAddrErr, lastRouteErr string
+
 	for {
 		n, err := watcher.Next()
 		if err != nil {
 			t.setBackendInitialized(err)
 			return
 		}
-		if n.State == nil {
+		changed := false
+		if n.State != nil {
+			currentState = *n.State
+			changed = true
+		}
+		if n.NetMap != nil {
+			lastNetMap = n.NetMap
+			changed = true
+		}
+		if !changed {
 			continue
 		}
 
-		if *n.State != ipn.NoState && !backendInitialized {
+		if currentState != ipn.NoState && !backendInitialized {
 			t.setBackendInitialized(nil)
 			backendInitialized = true
-			if !exitNodeNeedsStatus {
+			if !exitNodeNeedsStatus && t.hostTUN == nil {
 				return
 			}
 		}
-		if exitNodeNeedsStatus && *n.State == ipn.Running {
+		if exitNodeNeedsStatus && !exitNodeApplied && currentState == ipn.Running {
 			if err := t.applyExitNodePrefs(t.ctx); err != nil {
 				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
 			}
-			return
+			exitNodeApplied = true
+			if t.hostTUN == nil {
+				return
+			}
 		}
+		if t.hostTUN != nil {
+			t.syncHostStack(currentState, lastNetMap, &lastAddrErr, &lastRouteErr)
+		}
+	}
+}
+
+func (t *Tailscale) syncHostStack(state ipn.State, nm *netmap.NetworkMap, lastAddrErr, lastRouteErr *string) {
+	var address netip.Addr
+	var routes []netip.Prefix
+	if state == ipn.Running {
+		v4, _ := t.server.TailscaleIPs()
+		if v4.IsValid() {
+			address = v4
+			routes = tailscaleHostRoutes(t.option, nm)
+		}
+	}
+
+	if err := t.hostTUN.binding.SetAddress(address); err != nil {
+		if t.ctx.Err() == nil && !errors.Is(err, os.ErrClosed) {
+			if msg := err.Error(); msg != *lastAddrErr {
+				log.Warnln("[Tailscale](%s) update host-stack address: %v", t.Name(), err)
+				*lastAddrErr = msg
+			}
+		}
+	} else {
+		*lastAddrErr = ""
+	}
+
+	if err := t.hostTUN.binding.SetRoutes(routes); err != nil {
+		if t.ctx.Err() == nil && !errors.Is(err, os.ErrClosed) {
+			if msg := err.Error(); msg != *lastRouteErr {
+				log.Warnln("[Tailscale](%s) update host-stack routes: %v", t.Name(), err)
+				*lastRouteErr = msg
+			}
+		}
+	} else {
+		*lastRouteErr = ""
 	}
 }
 
@@ -719,8 +799,16 @@ func (t *Tailscale) Close() error {
 	t.startOnce.Do(func() {
 		t.startErr = errors.New("tailscale outbound closed")
 	})
-	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
-		return t.server.Close()
+	var errs []error
+	if t.hostTUN != nil {
+		if err := t.hostTUN.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
+		if err := t.server.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
