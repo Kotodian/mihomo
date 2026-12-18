@@ -55,6 +55,7 @@ type Tailscale struct {
 	serverStarted bool
 
 	hostTUN               *tailscaleHostTUN
+	localAPI              *tailscaleLocalAPIServer
 	hostForward           *tailscaleHostForwarder
 	unregisterHostForward []func()
 	unregisterDNSResolver func()
@@ -68,9 +69,10 @@ type TailscaleOption struct {
 	ControlURL  string                     `proxy:"control-url,omitempty"`
 	StateDir    string                     `proxy:"state-dir,omitempty"`
 	Ephemeral   bool                       `proxy:"ephemeral,omitempty"`
-	UDP         bool                       `proxy:"udp,omitempty"`
-	HostStack   string                     `proxy:"host-stack,omitempty"`
-	HostForward TailscaleHostForwardOption `proxy:"host-forward,omitempty"`
+	UDP            bool                       `proxy:"udp,omitempty"`
+	HostStack      string                     `proxy:"host-stack,omitempty"`
+	LocalAPISocket string                     `proxy:"local-api-socket,omitempty"`
+	HostForward    TailscaleHostForwardOption `proxy:"host-forward,omitempty"`
 
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
@@ -340,6 +342,10 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	if err != nil {
 		return nil, err
 	}
+	localAPISocket, err := resolveTailscaleLocalAPISocket(option.LocalAPISocket)
+	if err != nil {
+		return nil, err
+	}
 	if option.HostForward.Enabled {
 		if _, err := tailscaleHostForwardMode(option.HostForward); err != nil {
 			return nil, err
@@ -423,27 +429,45 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 			return nil, fmt.Errorf("start tailscale proxy: %w", err)
 		}
 		log.Infoln("[Tailscale](%s) host-stack enabled: mode=%s accept-routes=%v", option.Name, hostStack, option.AcceptRoutes != nil && *option.AcceptRoutes)
-		return outbound, nil
-	}
-	hostForward, err := newTailscaleHostForwarder(ctx, option.Name, option.HostForward, outbound.server.TailscaleIPs)
-	if err != nil {
-		_ = outbound.Close()
-		return nil, err
-	}
-	outbound.hostForward = hostForward
-	if hostForward != nil {
-		configureTailscaleHostForwardNetstackKeepalive()
-		if hostForward.tcp {
-			outbound.unregisterHostForward = append(outbound.unregisterHostForward, outbound.server.RegisterFallbackTCPHandler(hostForward.handleTCP))
+	} else {
+		hostForward, err := newTailscaleHostForwarder(ctx, option.Name, option.HostForward, outbound.server.TailscaleIPs)
+		if err != nil {
+			_ = outbound.Close()
+			return nil, err
 		}
-		if hostForward.udp {
-			outbound.unregisterHostForward = append(outbound.unregisterHostForward, outbound.server.RegisterFallbackUDPHandler(hostForward.handleUDP))
+		outbound.hostForward = hostForward
+		if hostForward != nil {
+			configureTailscaleHostForwardNetstackKeepalive()
+			if hostForward.tcp {
+				outbound.unregisterHostForward = append(outbound.unregisterHostForward, outbound.server.RegisterFallbackTCPHandler(hostForward.handleTCP))
+			}
+			if hostForward.udp {
+				outbound.unregisterHostForward = append(outbound.unregisterHostForward, outbound.server.RegisterFallbackUDPHandler(hostForward.handleUDP))
+			}
+			if err := outbound.start(); err != nil {
+				_ = outbound.Close()
+				return nil, fmt.Errorf("start tailscale proxy: %w", err)
+			}
+			log.Infoln("[Tailscale](%s) host-forward enabled: tcp=%v udp=%v target=%s", option.Name, hostForward.tcp, hostForward.udp, hostForward.target)
 		}
+	}
+	if localAPISocket != "" {
 		if err := outbound.start(); err != nil {
 			_ = outbound.Close()
 			return nil, fmt.Errorf("start tailscale proxy: %w", err)
 		}
-		log.Infoln("[Tailscale](%s) host-forward enabled: tcp=%v udp=%v target=%s", option.Name, hostForward.tcp, hostForward.udp, hostForward.target)
+		lc, err := outbound.server.LocalClient()
+		if err != nil {
+			_ = outbound.Close()
+			return nil, fmt.Errorf("get tailscale local client: %w", err)
+		}
+		localAPI, err := startTailscaleLocalAPI(ctx, option.Name, localAPISocket, lc.Dial)
+		if err != nil {
+			_ = outbound.Close()
+			return nil, fmt.Errorf("start tailscale local-api-socket: %w", err)
+		}
+		outbound.localAPI = localAPI
+		log.Infoln("[Tailscale](%s) local-api-socket listening at %s", option.Name, localAPISocket)
 	}
 	return outbound, nil
 }
@@ -800,6 +824,11 @@ func (t *Tailscale) Close() error {
 		t.startErr = errors.New("tailscale outbound closed")
 	})
 	var errs []error
+	if t.localAPI != nil {
+		if err := t.localAPI.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if t.hostTUN != nil {
 		if err := t.hostTUN.Close(); err != nil {
 			errs = append(errs, err)
