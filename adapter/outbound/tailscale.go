@@ -41,6 +41,8 @@ type Tailscale struct {
 	cancel      context.CancelFunc
 	startOnce   sync.Once
 	startErr    error
+	closeOnce   sync.Once
+	closeErr    error
 
 	backendInitOnce sync.Once
 	backendInitCh   chan struct{}
@@ -53,13 +55,14 @@ type Tailscale struct {
 
 type TailscaleOption struct {
 	BasicOption
-	Name       string `proxy:"name"`
-	Hostname   string `proxy:"hostname,omitempty"`
-	AuthKey    string `proxy:"auth-key,omitempty"`
-	ControlURL string `proxy:"control-url,omitempty"`
-	StateDir   string `proxy:"state-dir,omitempty"`
-	Ephemeral  bool   `proxy:"ephemeral,omitempty"`
-	UDP        bool   `proxy:"udp,omitempty"`
+	Name           string `proxy:"name"`
+	Hostname       string `proxy:"hostname,omitempty"`
+	AuthKey        string `proxy:"auth-key,omitempty"`
+	ControlURL     string `proxy:"control-url,omitempty"`
+	StateDir       string `proxy:"state-dir,omitempty"`
+	Ephemeral      bool   `proxy:"ephemeral,omitempty"`
+	UDP            bool   `proxy:"udp,omitempty"`
+	HostForwarding bool   `proxy:"host-forwarding,omitempty"`
 
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
@@ -180,10 +183,22 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	dnsTransport := tailscaleDNSTransport{tailscale: outbound}
 	outbound.dnsResolver = dns.NewResolverFromClient(dnsTransport)
 	outbound.unregisterDNSResolver = dns.RegisterTailscaleDnsClient(option.Name, dnsTransport)
+	if option.HostForwarding {
+		outbound.server.RegisterFallbackTCPHandler(outbound.hostTCPHandler)
+		outbound.server.RegisterFallbackUDPHandler(outbound.hostUDPHandler)
+		go func() {
+			if err := outbound.start(); err != nil && outbound.ctx.Err() == nil {
+				log.Warnln("[Tailscale](%s) start host forwarding failed: %v", option.Name, err)
+			}
+		}()
+	}
 	return outbound, nil
 }
 
 func (t *Tailscale) start() error {
+	if t.ctx.Err() != nil {
+		return net.ErrClosed
+	}
 	t.startOnce.Do(func() {
 		if err := t.server.Start(); err != nil {
 			t.startErr = err
@@ -200,7 +215,25 @@ func (t *Tailscale) start() error {
 		}
 		go t.watchBackendState()
 	})
+	if t.ctx.Err() != nil {
+		return net.ErrClosed
+	}
 	return t.startErr
+}
+
+// Status returns the LocalAPI status without waiting for login or a Running backend.
+func (t *Tailscale) Status(ctx context.Context) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := t.start(); err != nil {
+		return nil, err
+	}
+	lc, err := t.server.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	return lc.Status(ctx)
 }
 
 func (t *Tailscale) ensureStarted(ctx context.Context) error {
@@ -465,15 +498,17 @@ func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
 }
 
 func (t *Tailscale) Close() error {
-	t.cancel()
-	if t.unregisterDNSResolver != nil {
-		t.unregisterDNSResolver()
-	}
-	t.startOnce.Do(func() {
-		t.startErr = errors.New("tailscale outbound closed")
+	t.closeOnce.Do(func() {
+		t.cancel()
+		if t.unregisterDNSResolver != nil {
+			t.unregisterDNSResolver()
+		}
+		t.startOnce.Do(func() {
+			t.startErr = net.ErrClosed
+		})
+		if t.server != nil && t.serverStarted { // Wait for Start before closing tsnet.
+			t.closeErr = t.server.Close()
+		}
 	})
-	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
-		return t.server.Close()
-	}
-	return nil
+	return t.closeErr
 }

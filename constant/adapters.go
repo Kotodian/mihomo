@@ -151,6 +151,11 @@ type ProxyAdapter interface {
 	Close() error
 }
 
+// ProxyStatusProvider is optionally implemented by adapters with runtime status.
+type ProxyStatusProvider interface {
+	Status(ctx context.Context) (any, error)
+}
+
 type DelayHistory struct {
 	Time  time.Time `json:"time"`
 	Delay uint16    `json:"delay"`

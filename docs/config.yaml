@@ -1360,6 +1360,11 @@ proxies: # socks5
     # state-dir: ./tailscale # tsnet 状态目录，默认 tailscale
     # ephemeral: false # 是否作为 ephemeral node 登录，默认 false
     udp: true # 是否启用 UDP，默认 false
+    # host-forwarding: true # 将入站 TCP/UDP 的所有目标端口转发至宿主机 127.0.0.1 的同一端口，默认 false
+    # 启用 host-forwarding 后节点会主动启动，不需要先产生出站请求；入站 UDP 不受上面的 udp 开关限制。
+    # 宿主机服务看到的来源是本机；入站仍受 Tailnet ACL/grants 控制。
+    # GET /proxies/{name}/status 返回 Tailscale LocalAPI 状态（含 BackendState、AuthURL、TailscaleIPs、Self、Peer、Health）。
+    # 状态查询会启动节点，但不会等待登录完成；沿用 external-controller 的认证。
     # accept-routes: true # 是否接受 Tailnet 中发布的 subnet routes
     # exit-node: 100.64.0.1 # 使用指定 exit node，可填写节点 IP；也支持 auto:any
     # exit-node-allow-lan-access: true # 使用 exit node 时是否允许访问本地 LAN
