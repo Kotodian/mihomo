@@ -36,6 +36,8 @@ type Binding struct {
 	// Protected by shared.Mutex.
 	address netip.Addr
 	routes  []netip.Prefix
+	forward []netip.Prefix
+	peers   netip.Prefix
 	closed  bool
 }
 
@@ -50,6 +52,8 @@ type packetDevice interface {
 }
 
 type route struct {
+	forward []netip.Prefix
+	peers   netip.Prefix
 	address netip.Addr
 	binding *Binding
 }
@@ -334,17 +338,66 @@ func publishRoutes() {
 		table.mtu = shared.device.mtu()
 		for b := range shared.bindings {
 			if _, ok := shared.aliases[b.address]; ok && b.ctx.Err() == nil {
-				table.routes = append(table.routes, route{address: b.address, binding: b})
+				table.routes = append(table.routes, route{address: b.address, binding: b, forward: b.forward, peers: b.peers})
 			}
 		}
 	}
 	shared.table.Store(table)
 }
 
-// Inject delivers an unmodified IPv4 packet addressed to this instance to
-// the host kernel. Packets for other destinations are never host-forwarded.
+func (b *Binding) SetForwarding(peers netip.Prefix, prefixes []netip.Prefix) error {
+	shared.Lock()
+	defer shared.Unlock()
+	if b.closed || b.ctx.Err() != nil {
+		return os.ErrClosed
+	}
+	b.forward = nil
+	b.peers = netip.Prefix{}
+	defer publishRoutes()
+	if len(prefixes) == 0 {
+		return nil
+	}
+	if !peers.IsValid() || !peers.Addr().Is4() || !peers.Contains(b.address) || peers.Bits() == 0 {
+		return errors.New("invalid overlay peer prefix")
+	}
+	routes, err := normalizeHostRoutes(prefixes)
+	if err != nil {
+		return err
+	}
+	for _, p := range routes {
+		if p.Overlaps(peers) || !privateIPv4Prefix(p) {
+			return fmt.Errorf("invalid subnet route %v", p)
+		}
+	}
+	b.forward = routes
+	b.peers = peers
+	return nil
+}
+
+func privateIPv4Prefix(p netip.Prefix) bool {
+	for _, block := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		network := netip.MustParsePrefix(block)
+		if network.Contains(p.Addr()) && p.Bits() >= network.Bits() {
+			return true
+		}
+	}
+	return false
+}
+
+func (r route) forwards(peer, lan netip.Addr) bool {
+	if !r.peers.Contains(peer) || peer == r.address {
+		return false
+	}
+	for _, p := range r.forward {
+		if p.Contains(lan) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Binding) Inject(packet []byte) error {
-	_, destination, ok := packetAddresses(packet)
+	source, destination, ok := packetAddresses(packet)
 	if !ok {
 		return nil
 	}
@@ -356,7 +409,7 @@ func (b *Binding) Inject(packet []byte) error {
 		return nil
 	}
 	for _, route := range table.routes {
-		if route.binding == b && route.address == destination {
+		if route.binding == b && (route.address == destination || route.forwards(source, destination)) {
 			length := int(packet[2])<<8 | int(packet[3])
 			return table.device.inject(packet[:length])
 		}
@@ -422,12 +475,12 @@ func dispatch(device packetDevice, packet []byte) bool {
 	if table == nil || table.device != device || len(table.routes) == 0 {
 		return false
 	}
-	source, _, ok := packetAddresses(packet)
+	source, destination, ok := packetAddresses(packet)
 	if !ok {
 		return false
 	}
 	for _, route := range table.routes {
-		if source != route.address {
+		if source != route.address && !route.forwards(destination, source) {
 			continue
 		}
 		b := route.binding

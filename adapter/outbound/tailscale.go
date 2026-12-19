@@ -30,6 +30,7 @@ import (
 	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/net/netmon"
+	"github.com/metacubex/tailscale/net/tsaddr"
 	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/tsnet"
 	"github.com/metacubex/tailscale/types/netmap"
@@ -63,12 +64,12 @@ type Tailscale struct {
 
 type TailscaleOption struct {
 	BasicOption
-	Name        string                     `proxy:"name"`
-	Hostname    string                     `proxy:"hostname,omitempty"`
-	AuthKey     string                     `proxy:"auth-key,omitempty"`
-	ControlURL  string                     `proxy:"control-url,omitempty"`
-	StateDir    string                     `proxy:"state-dir,omitempty"`
-	Ephemeral   bool                       `proxy:"ephemeral,omitempty"`
+	Name           string                     `proxy:"name"`
+	Hostname       string                     `proxy:"hostname,omitempty"`
+	AuthKey        string                     `proxy:"auth-key,omitempty"`
+	ControlURL     string                     `proxy:"control-url,omitempty"`
+	StateDir       string                     `proxy:"state-dir,omitempty"`
+	Ephemeral      bool                       `proxy:"ephemeral,omitempty"`
 	UDP            bool                       `proxy:"udp,omitempty"`
 	HostStack      string                     `proxy:"host-stack,omitempty"`
 	LocalAPISocket string                     `proxy:"local-api-socket,omitempty"`
@@ -507,7 +508,7 @@ func (t *Tailscale) watchBackendState() {
 	}
 	mask := ipn.NotifyInitialState
 	if t.hostTUN != nil {
-		mask |= ipn.NotifyInitialNetMap
+		mask |= ipn.NotifyInitialNetMap | ipn.NotifyInitialPrefs
 	}
 	watcher, err := lc.WatchIPNBus(t.ctx, mask)
 	if err != nil {
@@ -521,6 +522,7 @@ func (t *Tailscale) watchBackendState() {
 	exitNodeApplied := false
 	var currentState ipn.State
 	var lastNetMap *netmap.NetworkMap
+	var advertised []netip.Prefix
 	var lastAddrErr, lastRouteErr string
 
 	for {
@@ -532,6 +534,13 @@ func (t *Tailscale) watchBackendState() {
 		changed := false
 		if n.State != nil {
 			currentState = *n.State
+			changed = true
+		}
+		if n.Prefs != nil {
+			advertised = nil
+			if n.Prefs.Valid() {
+				advertised = n.Prefs.AdvertiseRoutes().AsSlice()
+			}
 			changed = true
 		}
 		if n.NetMap != nil {
@@ -560,8 +569,31 @@ func (t *Tailscale) watchBackendState() {
 		}
 		if t.hostTUN != nil {
 			t.syncHostStack(currentState, lastNetMap, &lastAddrErr, &lastRouteErr)
+			var forward []netip.Prefix
+			if currentState == ipn.Running && lastNetMap != nil && lastNetMap.SelfNode.Valid() {
+				forward = activeSubnets(advertised, lastNetMap.SelfNode.PrimaryRoutes().AsSlice())
+			}
+			if err := t.hostTUN.binding.SetForwarding(tsaddr.CGNATRange(), forward); err != nil && t.ctx.Err() == nil {
+				log.Warnln("[Tailscale](%s) subnet forwarding: %v", t.Name(), err)
+			}
 		}
 	}
+}
+
+func activeSubnets(advertised, primary []netip.Prefix) []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range primary {
+		if !p.IsValid() || !p.Addr().Is4() || !p.Addr().IsPrivate() {
+			continue
+		}
+		for _, a := range advertised {
+			if p == a {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	return out
 }
 
 func (t *Tailscale) syncHostStack(state ipn.State, nm *netmap.NetworkMap, lastAddrErr, lastRouteErr *string) {

@@ -269,3 +269,55 @@ func TestDispatchAndInjectBidirectional(t *testing.T) {
 		t.Fatalf("injected packets = %v, want [%x]", dev.injected, inPkt)
 	}
 }
+
+func TestForwardingScope(t *testing.T) {
+	resetSharedState(t)
+	t.Cleanup(func() { resetSharedState(t) })
+	d := newFakeDevice("utun99", 1200)
+	if err := attach(d); err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan []byte, 1)
+	b := New(context.Background(), "ts", func(_ context.Context, p []byte) error { replies <- p; return nil })
+	defer b.Close()
+	peer := netip.MustParseAddr("100.70.0.3")
+	vm := netip.MustParseAddr("10.77.1.2")
+	other := vm.Next()
+	peers := netip.MustParsePrefix("100.64.0.0/10")
+	if err := b.SetAddress(peer.Next()); err != nil {
+		t.Fatal(err)
+	}
+	inbound := makeIPv4Packet(peer, vm)
+	reply := makeIPv4Packet(vm, peer)
+	if err := b.Inject(inbound); err != nil || len(d.injected) != 0 {
+		t.Fatal("unadvertised traffic delivered")
+	}
+	if err := b.SetForwarding(peers, []netip.Prefix{netip.PrefixFrom(vm, 32)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range [][]byte{inbound, makeIPv4Packet(peer, other), makeIPv4Packet(other, vm)} {
+		if err := b.Inject(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(d.injected) != 1 || !reflect.DeepEqual(d.injected[0], inbound) {
+		t.Fatal("wrong injection")
+	}
+	if dispatch(d, makeIPv4Packet(other, peer)) || dispatch(d, makeIPv4Packet(vm, other)) || !dispatch(d, reply) {
+		t.Fatal("wrong reply routing")
+	}
+	select {
+	case p := <-replies:
+		if !reflect.DeepEqual(p, reply) {
+			t.Fatal("modified reply")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing reply")
+	}
+	if err := b.SetForwarding(peers, nil); err != nil || dispatch(d, reply) {
+		t.Fatal("route not removed")
+	}
+	if b.SetForwarding(peers, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}) == nil {
+		t.Fatal("exit route allowed")
+	}
+}

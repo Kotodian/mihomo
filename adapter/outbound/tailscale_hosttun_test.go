@@ -171,3 +171,15 @@ func TestTailscaleHostRoutesExtraction(t *testing.T) {
 		t.Fatalf("accept-routes=true routes = %v, want %v", gotAccept, wantAccept)
 	}
 }
+
+func TestTailscaleActiveSubnets(t *testing.T) {
+	vm := netip.MustParsePrefix("10.77.1.2/32")
+	adv := []netip.Prefix{vm, netip.MustParsePrefix("10.77.2.0/24"), netip.MustParsePrefix("0.0.0.0/0")}
+	primary := []netip.Prefix{vm, netip.MustParsePrefix("10.77.3.0/24"), adv[2]}
+	if got := activeSubnets(adv, primary); len(got) != 1 || got[0] != vm {
+		t.Fatal(got)
+	}
+	if len(activeSubnets(nil, primary))+len(activeSubnets(adv, nil)) != 0 {
+		t.Fatal("stale forwarding")
+	}
+}
