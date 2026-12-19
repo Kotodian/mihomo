@@ -75,9 +75,10 @@ type TailscaleOption struct {
 	LocalAPISocket string                     `proxy:"local-api-socket,omitempty"`
 	HostForward    TailscaleHostForwardOption `proxy:"host-forward,omitempty"`
 
-	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
-	ExitNode               string `proxy:"exit-node,omitempty"`
-	ExitNodeAllowLANAccess *bool  `proxy:"exit-node-allow-lan-access,omitempty"`
+	AdvertiseRoutes        []string `proxy:"advertise-routes,omitempty"`
+	AcceptRoutes           *bool    `proxy:"accept-routes,omitempty"`
+	ExitNode               string   `proxy:"exit-node,omitempty"`
+	ExitNodeAllowLANAccess *bool    `proxy:"exit-node-allow-lan-access,omitempty"`
 }
 
 type TailscaleHostForwardOption struct {
@@ -508,7 +509,7 @@ func (t *Tailscale) watchBackendState() {
 	}
 	mask := ipn.NotifyInitialState
 	if t.hostTUN != nil {
-		mask |= ipn.NotifyInitialNetMap | ipn.NotifyInitialPrefs
+		mask |= ipn.NotifyInitialNetMap | ipn.NotifyInitialPrefs | ipn.NotifyPeerChanges
 	}
 	watcher, err := lc.WatchIPNBus(t.ctx, mask)
 	if err != nil {
@@ -543,8 +544,8 @@ func (t *Tailscale) watchBackendState() {
 			}
 			changed = true
 		}
-		if n.NetMap != nil {
-			lastNetMap = n.NetMap
+		if n.NetMap != nil || n.SelfChange != nil || len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 {
+			lastNetMap = updateRouteMap(lastNetMap, n)
 			changed = true
 		}
 		if !changed {
@@ -578,6 +579,37 @@ func (t *Tailscale) watchBackendState() {
 			}
 		}
 	}
+}
+
+func updateRouteMap(previous *netmap.NetworkMap, n ipn.Notify) *netmap.NetworkMap {
+	if n.NetMap != nil {
+		previous = n.NetMap
+	}
+	if previous == nil {
+		previous = &netmap.NetworkMap{}
+	}
+	result := &netmap.NetworkMap{SelfNode: previous.SelfNode}
+	peers := make(map[tailcfg.NodeID]tailcfg.NodeView)
+	if n.SelfChange != nil {
+		result.SelfNode = n.SelfChange.View()
+	}
+	if n.SelfChange == nil || n.NetMap != nil || n.PeersChanged == nil {
+		for _, p := range previous.Peers {
+			peers[p.ID()] = p
+		}
+	}
+	for _, p := range n.PeersChanged {
+		if p != nil {
+			peers[p.ID] = p.View()
+		}
+	}
+	for _, id := range n.PeersRemoved {
+		delete(peers, id)
+	}
+	for _, p := range peers {
+		result.Peers = append(result.Peers, p)
+	}
+	return result
 }
 
 func activeSubnets(advertised, primary []netip.Prefix) []netip.Prefix {
@@ -694,6 +726,20 @@ func buildTailscaleMaskedPrefs(option TailscaleOption) (*ipn.MaskedPrefs, error)
 	var mp ipn.MaskedPrefs
 	changed := false
 
+	if option.AdvertiseRoutes != nil {
+		for _, raw := range option.AdvertiseRoutes {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil || !p.Addr().Is4() || p.Masked() != p || !p.Addr().IsPrivate() || p.Bits() < 8 {
+				return nil, fmt.Errorf("invalid private subnet %q", raw)
+			}
+			if (p.Addr().As4()[0] == 172 && p.Bits() < 12) || (p.Addr().As4()[0] == 192 && p.Bits() < 16) {
+				return nil, fmt.Errorf("invalid private subnet %q", raw)
+			}
+			mp.AdvertiseRoutes = append(mp.AdvertiseRoutes, p)
+		}
+		mp.AdvertiseRoutesSet = true
+		changed = true
+	}
 	if option.AcceptRoutes != nil {
 		mp.RouteAll = *option.AcceptRoutes
 		mp.RouteAllSet = true

@@ -14,6 +14,7 @@ import (
 	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/component/hosttun"
 	wgTun "github.com/metacubex/tailscale-wireguard-go/tun"
+	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/types/netmap"
 	"github.com/metacubex/tailscale/types/views"
@@ -181,5 +182,29 @@ func TestTailscaleActiveSubnets(t *testing.T) {
 	}
 	if len(activeSubnets(nil, primary))+len(activeSubnets(adv, nil)) != 0 {
 		t.Fatal("stale forwarding")
+	}
+}
+
+func TestTailscaleRouteChanges(t *testing.T) {
+	subnet := netip.MustParsePrefix("10.77.1.2/32")
+	prefs, err := buildTailscaleMaskedPrefs(TailscaleOption{AdvertiseRoutes: []string{subnet.String()}})
+	if err != nil || prefs == nil || !prefs.AdvertiseRoutesSet || !reflect.DeepEqual(prefs.AdvertiseRoutes, []netip.Prefix{subnet}) {
+		t.Fatal("missing startup routes", err)
+	}
+	for _, bad := range []string{"0.0.0.0/0", "172.16.0.0/8", "10.77.1.2/24", "192.168.0.0/10", "127.0.0.1/32", "bad"} {
+		if _, err := buildTailscaleMaskedPrefs(TailscaleOption{AdvertiseRoutes: []string{bad}}); err == nil {
+			t.Fatal(bad)
+		}
+	}
+	n := &tailcfg.Node{ID: 12, PrimaryRoutes: []netip.Prefix{subnet}}
+	m := updateRouteMap(nil, ipn.Notify{PeersChanged: []*tailcfg.Node{n}})
+	accept := true
+	opt := TailscaleOption{AcceptRoutes: &accept}
+	if len(tailscaleHostRoutes(opt, m)) != 2 {
+		t.Fatal("missed peer route")
+	}
+	m = updateRouteMap(m, ipn.Notify{PeersRemoved: []tailcfg.NodeID{n.ID}, SelfChange: n})
+	if len(tailscaleHostRoutes(opt, m)) != 1 || m.SelfNode.PrimaryRoutes().Len() != 1 {
+		t.Fatal("stale route")
 	}
 }
