@@ -143,6 +143,10 @@ func TestTailscaleHostForwardUDPLargePacket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer incoming.Close()
+	// Darwin also limits datagrams sent by the simulated tailnet peer.
+	if err := incoming.SetWriteBuffer(65535); err != nil {
+		t.Fatal(err)
+	}
 	if err := incoming.SetReadBuffer(256 * 1024); err != nil {
 		t.Fatal(err)
 	}

@@ -229,6 +229,7 @@ func (f *tailscaleHostForwarder) handleUDP(src, dst netip.AddrPort) (func(nettyp
 		}
 		if udp, ok := backend.(*net.UDPConn); ok {
 			_ = udp.SetWriteBuffer(65535)
+			_ = udp.SetReadBuffer(65535)
 		}
 		log.Debugln("[Tailscale](%s) host-forward UDP %s -> %s", f.name, src, target)
 		_ = relayTailscaleHostUDP(f.ctx, client, backend, tailscaleHostForwardUDPIdleTimeout)
