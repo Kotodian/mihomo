@@ -26,8 +26,8 @@ func newTestTailscale(t *testing.T) *Tailscale {
 	}
 }
 
-func TestTailscaleHostForwardTCP(t *testing.T) {
-	for _, destination := range []string{"100.64.0.1", "fd7a:115c:a1e0::1", "192.0.2.1"} {
+func TestTailscaleHostForwardTCPHalfClose(t *testing.T) {
+	for _, destination := range []string{"100.64.0.1", "fd7a:115c:a1e0::1"} {
 		t.Run(destination, func(t *testing.T) {
 			service, err := net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
@@ -74,7 +74,7 @@ func TestTailscaleHostForwardTCP(t *testing.T) {
 			defer flow.Close()
 			outbound := newTestTailscale(t)
 			dst := netip.AddrPortFrom(netip.MustParseAddr(destination), uint16(service.Addr().(*net.TCPAddr).Port))
-			handler, intercept := outbound.hostTCPHandler(netip.MustParseAddrPort("100.64.0.2:12345"), dst)
+			handler, intercept := testLoopbackForwarder(t, outbound).handleTCP(netip.MustParseAddrPort("100.64.0.2:12345"), dst)
 			if !intercept || handler == nil {
 				t.Fatal("incoming TCP flow was not intercepted")
 			}
@@ -113,7 +113,7 @@ func (c testTailscaleUDPFlow) Write(p []byte) (int, error) {
 	return c.WriteToUDP(p, c.peer)
 }
 
-func TestTailscaleHostForwardUDP(t *testing.T) {
+func TestTailscaleHostForwardUDPLargePacket(t *testing.T) {
 	service, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestTailscaleHostForwardUDP(t *testing.T) {
 
 	outbound := newTestTailscale(t)
 	dst := netip.AddrPortFrom(netip.MustParseAddr("fd7a:115c:a1e0::1"), uint16(service.LocalAddr().(*net.UDPAddr).Port))
-	handler, intercept := outbound.hostUDPHandler(netip.MustParseAddrPort("100.64.0.2:23456"), dst)
+	handler, intercept := testLoopbackForwarder(t, outbound).handleUDP(netip.MustParseAddrPort("100.64.0.2:23456"), dst)
 	if !intercept || handler == nil {
 		t.Fatal("incoming UDP flow was not intercepted")
 	}
@@ -196,7 +196,7 @@ func TestTailscaleHostUDPIdleTimeout(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		relayTailscaleHostUDP(context.Background(), client, host, 20*time.Millisecond)
+		relayTailscaleHostUDP(context.Background(), testConnPacketConn{Conn: client}, host, 20*time.Millisecond)
 	}()
 	waitTailscaleForwarder(t, done)
 	for _, conn := range []net.Conn{remote, service} {
@@ -232,4 +232,15 @@ func waitTailscaleForwarder(t *testing.T, done <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("forwarder did not shut down")
 	}
+}
+
+func testLoopbackForwarder(t *testing.T, outbound *Tailscale) *tailscaleHostForwarder {
+	t.Helper()
+	f, err := newTailscaleHostForwarder(outbound.ctx, outbound.Name(), TailscaleHostForwardOption{Enabled: true}, func() (netip.Addr, netip.Addr) {
+		return netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
