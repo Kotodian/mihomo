@@ -41,8 +41,9 @@ func TestProxyStatus(t *testing.T) {
 		},
 	}
 	proxies := tunnel.Proxies()
-	proxies[base.Name()] = adapter.NewProxy(statusAdapter)
-	proxies["ordinary"] = adapter.NewProxy(outbound.NewBase(outbound.BaseOption{Name: "ordinary"}))
+	proxies[base.Name()] = adapter.NewProxy(outbound.NewAutoCloseProxyAdapter(statusAdapter))
+	ordinary := outbound.NewBase(outbound.BaseOption{Name: "ordinary"})
+	proxies["ordinary"] = adapter.NewProxy(outbound.NewAutoCloseProxyAdapter(ordinary))
 	defer delete(proxies, base.Name())
 	defer delete(proxies, "ordinary")
 

@@ -409,11 +409,22 @@ func (p *autoCloseProxyAdapter) Close() error {
 	return p.closeErr
 }
 
+// Embedding ProxyAdapter alone hides optional methods of the underlying adapter.
+func preserveProxyStatus(wrapper, adapter ProxyAdapter) ProxyAdapter {
+	if provider, ok := adapter.(C.ProxyStatusProvider); ok {
+		return struct {
+			ProxyAdapter
+			C.ProxyStatusProvider
+		}{wrapper, provider}
+	}
+	return wrapper
+}
+
 func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
 	proxy := &autoCloseProxyAdapter{
 		ProxyAdapter: adapter,
 	}
 	// auto close ProxyAdapter
 	runtime.SetFinalizer(proxy, (*autoCloseProxyAdapter).Close)
-	return proxy
+	return preserveProxyStatus(proxy, adapter)
 }

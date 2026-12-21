@@ -119,5 +119,5 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 		client:       client,
 		onlyTcp:      option.OnlyTcp,
 	}
-	return outbound, nil
+	return preserveProxyStatus(outbound, proxy), nil
 }
