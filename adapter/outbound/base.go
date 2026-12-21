@@ -358,6 +358,8 @@ func NewPacketConn(pc net.PacketConn, a ProxyAdapter) C.PacketConn {
 		break
 	case ipstackConn: // exclusion *mipstack.UDPConn
 		break
+	case *tsubasaPacketConn: // already handles read deadlines across all peers
+		break
 	default:
 		epc = N.NewDeadlineEnhancePacketConn(epc) // most conn from outbound can't handle readDeadline correctly
 	}

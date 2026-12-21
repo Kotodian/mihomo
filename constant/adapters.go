@@ -55,6 +55,7 @@ const (
 	ZeroTier
 	EasyTier
 	GostRelay
+	Tsubasa
 )
 
 const (
@@ -239,6 +240,8 @@ func (at AdapterType) String() string {
 		return "ShadowQuic"
 	case OpenVPN:
 		return "OpenVPN"
+	case Tsubasa:
+		return "Tsubasa"
 	case Tailscale:
 		return "Tailscale"
 	case ZeroTier:

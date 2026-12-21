@@ -20,6 +20,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 	proxies := make([]map[string]any, 0, len(rawLines))
 	names := make(map[string]int, 200)
+	var linkErr error
 
 	for _, raw := range rawLines {
 		line := strings.TrimRight(string(raw), " \r")
@@ -34,6 +35,14 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 		scheme = strings.ToLower(scheme)
 		switch scheme {
+		case "tsubasa":
+			node, err := parseTsubasa(line, names)
+			if err != nil {
+				linkErr = err
+				continue
+			}
+			proxies = append(proxies, node)
+
 		case "hysteria":
 			urlHysteria, err := url.Parse(line)
 			if err != nil {
@@ -718,6 +727,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 	}
 
 	if len(proxies) == 0 {
+		if linkErr != nil {
+			return nil, linkErr
+		}
 		return nil, fmt.Errorf("convert v2ray subscribe error: format invalid")
 	}
 

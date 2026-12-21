@@ -202,6 +202,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewOpenVPN(*openVPNOption)
+	case "tsubasa":
+		tsubasaOption := &outbound.TsubasaOption{BasicOption: basicOption}
+		err = decoder.Decode(mapping, tsubasaOption)
+		if err != nil {
+			break
+		}
+		proxy, err = outbound.NewTsubasa(*tsubasaOption)
 	case "tailscale":
 		tailscaleOption := &outbound.TailscaleOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, tailscaleOption)
