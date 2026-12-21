@@ -9,6 +9,8 @@ import (
 )
 
 type receiver struct {
+	rateStart, fastUntil    time.Time
+	rateBytes               uint64
 	ackID                   uint64
 	ackEvery, unreported    int
 	ackDelay                time.Duration
@@ -164,6 +166,11 @@ func (m *Mux) apply(f item) {
 	case data:
 		if s != nil {
 			s.ingest(f)
+			// A gap may block Read until repairs arrive. Give the sender room
+			// as soon as the wire rate shows the initial window is too small.
+			if s.err == nil && !s.fin && s.readWindow == initialReadWindow && m.lastActivity.Before(m.rx.fastUntil) {
+				s.updateCredit(m.lastActivity)
+			}
 		} else if f.id%2 == 1 && f.id < m.lastID {
 			m.release(uint64(len(f.body)))
 		}
@@ -211,6 +218,14 @@ func (r *receiver) arrive(pn uint64, size int, now time.Time) {
 		r.pending = make(map[uint64]int)
 	}
 	r.total += uint64(size)
+	if elapsed := now.Sub(r.rateStart); elapsed >= 50*time.Millisecond {
+		// Measure wire delivery before reassembly. A missing member can hold
+		// up the reader for several RTTs even on a high-capacity path.
+		if float64(r.total-r.rateBytes) >= elapsed.Seconds()*(4*initialReadWindow) {
+			r.fastUntil = now.Add(5 * time.Second)
+		}
+		r.rateStart, r.rateBytes = now, r.total
+	}
 	if pn > r.high {
 		r.high, r.at = pn, now
 		if pn%512 == 0 {
@@ -290,7 +305,7 @@ func (r *receiver) report(now time.Time, budget int) []byte {
 		} else {
 			b = numbers(b, uint64(len(g.sources))+1, uint64(len(g.rows)))
 		}
-		if i >= 32 || len(b)+3 > budget {
+		if i >= maxReportGroups || len(b)+3 > budget {
 			b = b[:start]
 			b[pos] |= 1
 			break

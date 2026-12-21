@@ -2,6 +2,8 @@ package stream
 
 import "encoding/binary"
 
+const maxReportGroups = 32
+
 const (
 	header    = 7
 	data      = 1
@@ -84,7 +86,7 @@ func (c *cursor) receipt() *receipt {
 	flags := c.number()
 	count := flags >> 1
 	r.more = flags&1 != 0
-	if r.ahead > r.total || r.missing >= r.settled || count > 32 {
+	if r.ahead > r.total || r.missing >= r.settled || count > maxReportGroups {
 		c.bad = true
 		return nil
 	}

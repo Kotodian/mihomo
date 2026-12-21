@@ -57,7 +57,7 @@ func TestRepairBeforeData(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.SetDeadline(time.Now().Add(time.Second))
-	if b := sent(t, out); !bytes.Equal(b, []byte{1, 0, 5, 1, 3, 'a', ':', '1', 11, 0, 0}) {
+	if b := sent(t, out); !bytes.Equal(b, []byte{1, 0, 5, 1, 3, 'a', ':', '1', 3, 1, 0x80, 0x80, 0x10, 11, 0, 0}) {
 		t.Fatalf("open %x", b)
 	}
 	// Independent wire vectors for two members containing "abc" and "de".
@@ -80,6 +80,53 @@ func TestRepairBeforeData(t *testing.T) {
 	defer m.mu.Unlock()
 	if m.rx.next != 5 || !m.rx.groups[1].done {
 		t.Fatal("lost packet was not recovered")
+	}
+}
+
+func TestReceiveCreditFollowsRepairBacklog(t *testing.T) {
+	m := &Mux{}
+	m.rx.settled, m.rx.missing = 201, 30
+	s := &channel{mux: m, id: 1, readWindow: initialReadWindow, readLimit: initialReadWindow}
+	now := time.Unix(10, 0)
+	s.consumed = initialReadWindow / 4
+	s.updateCredit(now)
+	s.consumed += initialReadWindow
+	s.updateCredit(now.Add(time.Second))
+	if s.readWindow != initialReadWindow {
+		t.Fatal("slow high-loss stream grew its window")
+	}
+	var rx receiver
+	for pn := uint64(1); pn <= 100; pn++ {
+		rx.arrive(pn, 1300, now.Add(time.Duration(pn)*time.Millisecond))
+	}
+	m.rx.fastUntil = rx.fastUntil
+	m.lastActivity = now.Add(1200 * time.Millisecond)
+	m.channels = map[uint64]*channel{s.id: s}
+	m.apply(item{kind: data, id: s.id, offset: s.consumed + 1, body: []byte("x")})
+	if s.readWindow != streamWindow || s.in.Len() != 0 || len(s.pending) != 1 {
+		t.Fatal("fast path must regain full credit even while a gap blocks Read")
+	}
+	m.rx.groups = make(map[uint64]*group)
+	for i := range uint64(maxReportGroups) {
+		m.rx.groups[i+1] = &group{}
+	}
+	before, queued := s.readLimit, len(m.queue)
+	s.consumed += streamWindow / 4
+	s.updateCredit(now.Add(7 * time.Second))
+	if s.readWindow != initialReadWindow || s.readLimit != before || len(m.queue) != queued {
+		t.Fatal("backlog must slow new credit without retracting existing credit")
+	}
+	s.consumed = before
+	s.updateCredit(now.Add(8 * time.Second))
+	if s.readLimit != before+initialReadWindow {
+		t.Fatal("stream stalled after draining the old window")
+	}
+	clear(m.rx.groups)
+	m.rx.missing = 2
+	s.consumed = s.readLimit
+	s.updateCredit(now.Add(10 * time.Second))
+	if s.readWindow != streamWindow {
+		t.Fatal("low-loss stream did not regain full credit")
 	}
 }
 

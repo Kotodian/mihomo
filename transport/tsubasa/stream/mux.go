@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	streamWindow = 8 << 20
-	connWindow   = 32 << 20
-	queueLimit   = 256
-	idleInterval = 10 * time.Second
+	streamWindow      = 8 << 20
+	initialReadWindow = 256 << 10
+	connWindow        = 32 << 20
+	queueLimit        = 256
+	idleInterval      = 10 * time.Second
 	// Reserve two packet varints and the largest MEMBER trailer.
 	packetRoom = header + 20 + 5
 )
@@ -167,8 +168,19 @@ func (m *Mux) start(ctx context.Context, addr string, udp bool) (*channel, error
 	}
 	s := &channel{mux: m, id: id, remote: address(addr), limit: limit{max: m.initial}, udp: udp}
 	m.lastID = id + 1
+	b = append(append(b, byte(len(target))), target...)
+	if !udp {
+		s.readWindow = initialReadWindow
+		s.readLimit = initialReadWindow
+		// Send the initial credit with OPEN so it cannot arrive before the stream.
+		if creditFrame := numbers([]byte{credit}, id, s.readLimit); len(b)+len(creditFrame)+packetRoom <= m.mtu {
+			b = append(b, creditFrame...)
+		} else {
+			s.readWindow, s.readLimit = streamWindow, streamWindow
+		}
+	}
 	m.channels[id] = s
-	m.enqueue(append(append(b, byte(len(target))), target...))
+	m.enqueue(b)
 	return s, nil
 }
 

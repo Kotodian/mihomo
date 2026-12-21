@@ -22,20 +22,21 @@ type segment struct {
 
 // All channel state is guarded by mux.mu.
 type channel struct {
-	mux                        *Mux
-	id                         uint64
-	remote                     address
-	udp                        bool
-	limit                      limit
-	sent, consumed, advertised uint64
-	in                         bytes.Buffer
-	pending                    []segment
-	messages                   [][]byte
-	fin                        bool
-	end                        uint64
-	writeClosed                bool
-	err                        error
-	rd, wd                     time.Time
+	mux                   *Mux
+	id                    uint64
+	remote                address
+	udp                   bool
+	limit                 limit
+	sent, consumed        uint64
+	readWindow, readLimit uint64
+	in                    bytes.Buffer
+	pending               []segment
+	messages              [][]byte
+	fin                   bool
+	end                   uint64
+	writeClosed           bool
+	err                   error
+	rd, wd                time.Time
 }
 
 func (s *channel) LocalAddr() net.Addr  { return address("local") }
@@ -135,9 +136,8 @@ func (s *channel) Read(p []byte) (int, error) {
 			n, _ := s.in.Read(p)
 			s.consumed += uint64(n)
 			m.release(uint64(n))
-			if s.consumed-s.advertised >= streamWindow/4 {
-				s.advertised = s.consumed
-				m.enqueue(numbers([]byte{credit}, s.id, s.consumed+streamWindow))
+			if s.consumed+s.readWindow*3/4 >= s.readLimit {
+				s.updateCredit(time.Now())
 			}
 			return n, nil
 		}
@@ -145,6 +145,24 @@ func (s *channel) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		m.wait(s.rd)
+	}
+}
+
+// Keep slow, lossy paths from filling the repair backlog.
+func (s *channel) updateCredit(now time.Time) {
+	m := s.mux
+	// A full report cannot tell the sender which later stripes need repair.
+	// Otherwise allow the full window on fast paths or after observing at
+	// most 5% loss over at least 128 settled packets.
+	lowLoss := m.rx.settled > 128 && m.rx.missing <= (m.rx.settled-1)/20
+	s.readWindow = initialReadWindow
+	if now.Before(m.rx.fastUntil) || lowLoss && len(m.rx.groups) < maxReportGroups {
+		s.readWindow = streamWindow
+	}
+	// Let outstanding credit drain without retracting bytes already granted.
+	if limit := s.consumed + s.readWindow; limit > s.readLimit {
+		s.readLimit = limit
+		m.enqueue(numbers([]byte{credit}, s.id, limit))
 	}
 }
 
@@ -159,7 +177,7 @@ func (m *Mux) release(n uint64) {
 func (s *channel) ingest(f item) {
 	end := f.offset + uint64(len(f.body))
 	next := s.consumed + uint64(s.in.Len())
-	if end > s.advertised+streamWindow || (s.fin && end > s.end) || (f.flag&1 != 0 && (end < next || s.fin && end != s.end)) {
+	if end > s.readLimit || (s.fin && end > s.end) || (f.flag&1 != 0 && (end < next || s.fin && end != s.end)) {
 		s.abort(ErrReset)
 		s.mux.enqueue(numbers([]byte{reset}, s.id, 1))
 		return
